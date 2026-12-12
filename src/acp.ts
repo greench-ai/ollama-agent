@@ -23,7 +23,7 @@ import {
   loadProjectInstructions,
 } from "./core/project.ts";
 import { buildSystemPrompt } from "./core/prompt.ts";
-import type { ImageAttachment } from "./core/types.ts";
+import type { ImageAttachment, Tool } from "./core/types.ts";
 import { loadMcpConfig } from "./mcp/config.ts";
 import { McpManager } from "./mcp/manager.ts";
 import { allTools } from "./tools/index.ts";
@@ -41,6 +41,12 @@ interface AcpOptions {
   think: boolean;
   mcpConfig?: string;
   noMcp: boolean;
+  /**
+   * A one-shot prompt supplied as a positional argument. Hosts that drive an
+   * agent by executing it with a message (`tool --acp "do this"`) use this
+   * instead of speaking the ACP JSON-RPC protocol over stdin/stdout.
+   */
+  prompt?: string;
 }
 
 interface AcpSession {
@@ -57,13 +63,24 @@ interface AcpSession {
 
 type JsonObject = Record<string, unknown>;
 
-function parseArgs(argv: string[]): AcpOptions {
+/** A one-shot invocation the caller can fix; reported without a stack trace. */
+class OneShotUsageError extends Error {}
+
+/** Result of parsing argv: options plus the informational flags that exit early. */
+interface ParsedArgs {
+  options: AcpOptions;
+  /** Set when `--help` or `--version` was asked for; the caller prints and exits. */
+  early?: { kind: "help" } | { kind: "version" };
+}
+
+export function parseArgs(argv: string[]): ParsedArgs {
   const options: AcpOptions = {
     cwd: process.cwd(),
     mode: "default",
     think: false,
     noMcp: false,
   };
+  let early: ParsedArgs["early"];
   const take = (index: number, flag: string): string => {
     const value = argv[index + 1];
     if (!value) throw new Error(`Missing value for ${flag}`);
@@ -118,17 +135,33 @@ function parseArgs(argv: string[]): AcpOptions {
         options.noMcp = true;
         break;
       case "--help":
-        process.stderr.write(
-          "usage: ollama-agent-acp [--model m] [--cwd dir] [--mode mode] [--host url] [--no-mcp]\n",
-        );
-        process.exit(0);
+        early = { kind: "help" };
         break;
-      default:
-        throw new Error(`Unknown argument "${arg}".`);
+      case "--version":
+      case "-v":
+        early = { kind: "version" };
+        break;
+      default: {
+        if (arg.startsWith("-")) {
+          throw new OneShotUsageError(`Unknown argument "${arg}".`);
+        }
+        // The first positional argument is the one-shot prompt; anything after
+        // it continues the same prompt so an unquoted host command still works.
+        options.prompt =
+          options.prompt === undefined ? arg : `${options.prompt} ${arg}`;
+        break;
+      }
     }
   }
-  return options;
+  return { options, early };
 }
+
+const HELP_TEXT = [
+  "usage: ollama-agent-acp [--model m] [--cwd dir] [--mode mode] [--host url] [--no-mcp] [prompt]",
+  "  With no prompt, speaks ACP over stdin/stdout.",
+  "  With a prompt, runs that one request and exits (exit 0 on success).",
+  "",
+].join("\n");
 
 class JsonRpcConnection {
   private nextId = 1;
@@ -307,8 +340,119 @@ export function promptText(
   };
 }
 
+/**
+ * Run a single prompt without speaking ACP, for hosts that execute an agent
+ * with a message and read its stdout. Progress goes to stderr so stdout stays
+ * a clean transcript of the agent's answer.
+ *
+ * There is no peer to answer `session/request_permission`, so the permission
+ * mode decides: `default` and `plan` cannot prompt and are refused up front
+ * rather than silently denying every mutation mid-run.
+ */
+async function runOneShot(params: {
+  options: AcpOptions;
+  provider: OllamaProvider;
+  model: string;
+  cwd: string;
+  tools: Tool[];
+  mcp?: McpManager;
+}): Promise<void> {
+  const { options, provider, model, cwd } = params;
+  const prompt = (options.prompt ?? "").trim();
+  if (!prompt) throw new OneShotUsageError("The prompt is empty.");
+  if (options.mode === "default" || options.mode === "plan") {
+    throw new OneShotUsageError(
+      `One-shot mode cannot ask for permission, and --mode ${options.mode} needs to. ` +
+        "Re-run with --mode acceptEdits or --mode bypassPermissions.",
+    );
+  }
+
+  const [instructions, definitions, skills, hooks] = await Promise.all([
+    loadProjectInstructions(cwd),
+    loadAgentDefinitions(cwd),
+    loadSkills(cwd),
+    HooksEngine.load(cwd),
+  ]);
+  const system = buildSystemPrompt({
+    cwd,
+    toolNames: allTools.map((tool) => tool.name),
+    mode: options.mode,
+    instructions,
+    subagents: [...definitions.keys()],
+    extra: [agentCatalogPrompt(definitions)],
+  });
+
+  const session = await Session.create({ cwd, model });
+  const controller = new AbortController();
+  const onSignal = (): void => controller.abort();
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
+  const permission = new PermissionEngine(options.mode, async (request) => {
+    process.stderr.write(`[acp] denied ${request.tool}: no peer to ask\n`);
+    return "deny";
+  });
+
+  const agent = new Agent({
+    provider,
+    model,
+    tools: params.tools,
+    permissions: permission,
+    session,
+    cwd,
+    system,
+    think: options.think,
+    numCtx: options.numCtx,
+    agentDefinitions: definitions,
+    skills,
+    hooks,
+    onEvent: (event: AgentEvent) => {
+      switch (event.type) {
+        case "text":
+          process.stdout.write(event.text);
+          break;
+        case "tool_start":
+          process.stderr.write(`[acp] ${event.name}\n`);
+          break;
+        case "tool_end":
+          process.stderr.write(
+            `[acp] ${event.name} ${event.isError ? "failed" : "ok"}\n`,
+          );
+          break;
+        case "error":
+          process.stderr.write(`[acp] error: ${event.message}\n`);
+          break;
+        default:
+          break;
+      }
+    },
+  });
+  agent.signal = controller.signal;
+
+  try {
+    await agent.run(prompt);
+    if (!controller.signal.aborted) process.stdout.write("\n");
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    await agent.close();
+    // MCP child processes and their stdio pipes keep the loop alive; this mode
+    // owns the process, so close them and exit rather than lingering forever.
+    await params.mcp?.close().catch(() => {});
+    await new Promise<void>((resolve) => process.stdout.write("", () => resolve()));
+  }
+}
+
 async function main(): Promise<void> {
-  const options = parseArgs(process.argv.slice(2));
+  const { options, early } = parseArgs(process.argv.slice(2));
+  if (early?.kind === "help") {
+    process.stderr.write(HELP_TEXT);
+    return;
+  }
+  if (early?.kind === "version") {
+    process.stdout.write(`${VERSION}\n`);
+    return;
+  }
   const cwd = await assertDirectory(options.cwd);
   const provider = new OllamaProvider({
     host: options.host ?? process.env.OLLAMA_HOST ?? "http://127.0.0.1:11434",
@@ -688,6 +832,14 @@ async function main(): Promise<void> {
     `[acp] ollama-agent ${VERSION} · ${model} · ${cwd}\n`,
   );
 
+  if (options.prompt !== undefined) {
+    await runOneShot({ options, provider, model, cwd, tools, mcp });
+    // Exit explicitly: a host that execs us reads stdout to EOF, and any
+    // lingering handle (MCP pipes, timers in the agent) must not hold it open.
+    process.exitCode = 0;
+    return;
+  }
+
   const reader = createInterface({
     input: process.stdin,
     crlfDelay: Infinity,
@@ -708,9 +860,13 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   main().catch((error) => {
+    const message = error instanceof Error ? error.message : String(error);
+    // A host reading our stderr wants the reason, not a stack. Keep the stack
+    // for unexpected faults so real bugs stay diagnosable.
+    const isExpected = error instanceof OneShotUsageError;
     process.stderr.write(
-      `[acp] ${error instanceof Error ? error.stack ?? error.message : error}\n`,
+      isExpected ? `[acp] ${message}\n` : `[acp] ${error instanceof Error ? error.stack ?? message : message}\n`,
     );
-    process.exit(1);
+    process.exit(isExpected ? 2 : 1);
   });
 }
