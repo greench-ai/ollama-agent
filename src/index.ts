@@ -13,8 +13,14 @@ import { HooksEngine, describeHooks } from "./core/hooks.ts";
 import { formatTelemetry } from "./core/telemetry.ts";
 import { MAX_IMAGE_BYTES, loadImageAttachment } from "./core/images.ts";
 import { MAX_ATTACHMENTS, readFileAttachment } from "./core/files.ts";
-import type { FileAttachment, ImageAttachment } from "./core/types.ts";
+import type {
+  FileAttachment,
+  ImageAttachment,
+  ModelInfo,
+  Provider,
+} from "./core/types.ts";
 import { OllamaProvider } from "./core/ollama.ts";
+import { LlamaCppProvider } from "./core/llama-cpp.ts";
 import {
   PERMISSION_MODES,
   PermissionEngine,
@@ -33,6 +39,7 @@ export interface CliOptions {
   model?: string;
   host?: string;
   apiKey?: string;
+  provider?: "ollama" | "llamacpp";
   cwd?: string;
   mode: PermissionMode;
   think: boolean;
@@ -77,6 +84,15 @@ export function parseArgs(argv: string[]): CliOptions {
         options.apiKey = take(i, arg);
         i += 1;
         break;
+      case "--provider": {
+        const value = take(i, arg);
+        if (value !== "ollama" && value !== "llamacpp") {
+          throw new Error(`Unknown provider "${value}". Expected one of: ollama, llamacpp`);
+        }
+        options.provider = value;
+        i += 1;
+        break;
+      }
       case "--cwd":
         options.cwd = take(i, arg);
         i += 1;
@@ -137,8 +153,11 @@ Usage
 
 Options
   -m, --model <name>     Model name (default: $OLLAMA_MODEL or first model)
-      --host <url>       Ollama base URL (default: $OLLAMA_HOST or http://127.0.0.1:11434)
-      --api-key <key>    Bearer token for Ollama Cloud (default: $OLLAMA_API_KEY)
+      --host <url>       Provider base URL (default: $OLLAMA_HOST or http://127.0.0.1:11434,
+                         or http://127.0.0.1:8080 for --provider llamacpp)
+      --api-key <key>    Bearer token for Ollama Cloud / a llama-server --api-key
+      --provider <name>  ollama (default) | llamacpp
+                         llamacpp talks to a running llama-server over HTTP
       --cwd <dir>        Working directory (default: current directory)
       --mode <mode>      default | acceptEdits | plan | bypassPermissions
       --think            Request reasoning output from thinking models
@@ -203,11 +222,17 @@ async function main(): Promise<void> {
   }
 
   const cwd = path.resolve(options.cwd ?? process.cwd());
-  const host = options.host ?? process.env.OLLAMA_HOST ?? "http://127.0.0.1:11434";
+  const providerName = options.provider ?? "ollama";
+  const defaultHost =
+    providerName === "llamacpp" ? "http://127.0.0.1:8080" : "http://127.0.0.1:11434";
+  const host = options.host ?? process.env.OLLAMA_HOST ?? defaultHost;
   const apiKey = options.apiKey ?? process.env.OLLAMA_API_KEY;
-  const provider = new OllamaProvider({ host, apiKey });
+  const provider: Provider =
+    providerName === "llamacpp"
+      ? new LlamaCppProvider({ host, apiKey, model: options.model })
+      : new OllamaProvider({ host, apiKey });
 
-  let models: Awaited<ReturnType<OllamaProvider["listModels"]>> = [];
+  let models: ModelInfo[] = [];
   try {
     models = await provider.listModels();
   } catch (error) {
@@ -237,7 +262,7 @@ async function main(): Promise<void> {
 
   let capabilityNote = "";
   try {
-    const info = await provider.showModel(model);
+    const info = await provider.showModel?.(model);
     if (info?.capabilities && info.capabilities.length > 0) {
       if (!info.capabilities.includes("tools")) {
         capabilityNote = "This model does not advertise tool support; tool calls may fail.";
@@ -371,7 +396,7 @@ async function main(): Promise<void> {
   });
 
   console.log(
-    `${style.bold("ollama-agent")} ${style.dim("·")} ${style.cyan(model)} ${style.dim("·")} ${style.dim(provider.baseUrl)}`,
+    `${style.bold("ollama-agent")} ${style.dim("·")} ${style.cyan(model)} ${style.dim("·")} ${style.dim(provider.baseUrl ?? host)}`,
   );
   console.log(
     `${style.dim("mode")} ${options.mode}  ${style.dim("·")}  ${style.dim(cwd)}`,
