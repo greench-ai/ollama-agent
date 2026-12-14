@@ -111,8 +111,14 @@ jobs:
           # a fresh self-signed cert reports CSSMERR_TP_NOT_TRUSTED and signing is
           # silently skipped. Mark it trusted for code signing in this keychain, and
           # default-trust it so no UI prompt is possible on a headless runner.
-          security add-trusted-cert -d -r trustRoot -p codeSign -k "$KEYCHAIN" \
-            "$RUNNER_TEMP/cert.pem"
+          # Must not block: on a headless runner add-trusted-cert can sit waiting for a
+          # Trust-settings dialog (it hung this job for 20+ minutes). Bounded, and into the
+          # login keychain where the trust evaluation actually looks.
+          if ! timeout 60 security add-trusted-cert -d -r trustRoot -p codeSign \
+                 -k "$HOME/Library/Keychains/login.keychain-db" \
+                 "$RUNNER_TEMP/cert.pem"; then
+            echo "::warning::add-trusted-cert did not complete; signing may be skipped"
+          fi
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           echo "OA_MAC_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
           # Name the identity so a signing failure is loud, not a silent skip.
