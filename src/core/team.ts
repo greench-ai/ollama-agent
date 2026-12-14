@@ -1,5 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { access, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import {
+  access,
+  copyFile,
+  mkdir,
+  readFile,
+  rename,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import type { AgentDefinition } from "./agent-definitions.ts";
 import type { PermissionEngine } from "./permissions.ts";
@@ -396,7 +404,17 @@ export class TeamManager implements TeamController {
         await mkdir(this.teamDir, { recursive: true });
         const temporary = `${this.stateFile}.tmp`;
         await writeFile(temporary, payload, "utf8");
-        await rename(temporary, this.stateFile);
+        // Windows refuses to rename onto an existing file (EPERM/EEXIST), and it also
+        // refuses while another handle holds the target, which happens when several
+        // saves are queued. Fall back to a copy-then-unlink so the state still lands.
+        try {
+          await rename(temporary, this.stateFile);
+        } catch (error) {
+          const code = (error as { code?: string }).code;
+          if (code !== "EPERM" && code !== "EEXIST" && code !== "EACCES") throw error;
+          await copyFile(temporary, this.stateFile);
+          await unlink(temporary);
+        }
       })
       .catch(() => {});
     return this.saveChain;
