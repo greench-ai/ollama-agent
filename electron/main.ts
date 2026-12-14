@@ -6,8 +6,15 @@ import path from "node:path";
 import process from "node:process";
 import { Agent, type AgentEvent } from "../src/core/agent.ts";
 import { MAX_IMAGES, validateImageAttachment } from "../src/core/images.ts";
-import type { FileAttachment, ImageAttachment } from "../src/core/types.ts";
+import type {
+  FileAttachment,
+  ImageAttachment,
+  ModelInfo,
+  Provider,
+} from "../src/core/types.ts";
 import { OllamaProvider } from "../src/core/ollama.ts";
+import { LlamaCppProvider } from "../src/core/llama-cpp.ts";
+import { MultiProvider } from "../src/core/provider-registry.ts";
 import {
   PERMISSION_MODES,
   PermissionEngine,
@@ -26,6 +33,7 @@ import {
   updateSettings,
   type AppSettings,
   type SettingsPatch,
+  backendsFromEnv,
 } from "../src/core/settings.ts";
 import { importTweakcnTheme } from "../src/core/theme.ts";
 import { purgeAllSessions, purgeSession } from "../src/core/purge.ts";
@@ -70,6 +78,7 @@ import { allTools } from "../src/tools/index.ts";
 interface Options {
   host?: string;
   apiKey?: string;
+  provider?: "ollama" | "llamacpp";
   model?: string;
   cwd: string;
   mode: PermissionMode;
@@ -98,6 +107,17 @@ function parseOptions(argv: string[]): Options {
         options.apiKey = take(index);
         index += 1;
         break;
+      case "--provider": {
+        const value = take(index);
+        if (value !== "ollama" && value !== "llamacpp") {
+          throw new Error(
+            `Unknown provider "${value}". Expected one of: ollama, llamacpp`,
+          );
+        }
+        options.provider = value;
+        index += 1;
+        break;
+      }
       case "--model":
       case "-m":
         options.model = take(index);
@@ -134,7 +154,7 @@ function parseOptions(argv: string[]): Options {
 const options = parseOptions(process.argv.slice(1));
 
 let mainWindow: BrowserWindow | null = null;
-let provider: OllamaProvider;
+let provider: Provider;
 let agent: Agent;
 let permissions: PermissionEngine;
 let session: Session;
@@ -351,12 +371,23 @@ function forwardAgentEvent(event: AgentEvent): void {
 async function initCore(): Promise<void> {
   settings = await loadSettings();
   projectInstructions = await loadProjectInstructions(options.cwd);
-  provider = new OllamaProvider({
-    host: options.host ?? process.env.OLLAMA_HOST ?? "http://127.0.0.1:11434",
-    apiKey: options.apiKey ?? process.env.OLLAMA_API_KEY,
-  });
+  const providerName = options.provider ?? "ollama";
+  const defaultHost =
+    providerName === "llamacpp" ? "http://127.0.0.1:8080" : "http://127.0.0.1:11434";
+  const host = options.host ?? process.env.OLLAMA_HOST ?? defaultHost;
+  const apiKey = options.apiKey ?? process.env.OLLAMA_API_KEY;
 
-  let models: Awaited<ReturnType<OllamaProvider["listModels"]>> = [];
+  // Multi-backend when configured; otherwise the single --provider behaviour.
+  const configured = backendsFromEnv();
+  if (configured.length > 0) {
+    provider = new MultiProvider({ backends: configured });
+  } else if (providerName === "llamacpp") {
+    provider = new LlamaCppProvider({ host, apiKey, model: options.model });
+  } else {
+    provider = new OllamaProvider({ host, apiKey });
+  }
+
+  let models: ModelInfo[] = [];
   try {
     models = await provider.listModels();
   } catch (error) {

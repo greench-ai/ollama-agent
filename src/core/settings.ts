@@ -109,3 +109,46 @@ export async function updateSettings(
   await writeFile(settingsPath(), JSON.stringify(next, null, 2), "utf8");
   return next;
 }
+
+
+/**
+ * One backend the agent should expose to the model picker.
+ *
+ * Several may be active at once: a machine can run a local Ollama daemon,
+ * Ollama Cloud, and a llama-server with a large model simultaneously.
+ */
+export interface BackendSettings {
+  /** Short label used to qualify model names, e.g. "local", "cloud", "cpp". */
+  name: string;
+  /** "ollama" (local daemon or https://ollama.com) or "llamacpp" (llama-server). */
+  kind: "ollama" | "llamacpp";
+  /** Base URL. */
+  host: string;
+  /** Bearer token; for Ollama Cloud or a llama-server started with --api-key. */
+  apiKey?: string;
+  /** Model to send for llamacpp; llama-server ignores it but older builds reject "". */
+  model?: string;
+  /** Keep the entry but stop probing it. */
+  disabled?: boolean;
+}
+
+/** Backends from the environment, so a machine can be configured without a file. */
+export function backendsFromEnv(env: NodeJS.ProcessEnv = process.env): BackendSettings[] {
+  const raw = env.OLLAMA_AGENT_BACKENDS;
+  if (!raw || raw.trim() === "") return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is BackendSettings => {
+      if (!entry || typeof entry !== "object") return false;
+      const item = entry as Record<string, unknown>;
+      return (
+        typeof item.name === "string" &&
+        (item.kind === "ollama" || item.kind === "llamacpp") &&
+        typeof item.host === "string"
+      );
+    });
+  } catch {
+    return [];
+  }
+}

@@ -204,4 +204,8 @@ export interface Provider {
   listModels(): Promise<ModelInfo[]>;
   /** Optional model context-length lookup (Ollama /api/show). */
   contextWindow?(model: string): Promise<number | undefined>;
+  /** Optional richer model metadata, used for capability notes. */
+  showModel?(model: string): Promise<ModelInfo | undefined>;
+  /** Optional base URL, shown in the CLI header. */
+  readonly baseUrl?: string;
 }
