@@ -93,7 +93,12 @@ jobs:
             -days 1095 -subj "/CN=Ollama Agent (self-signed)/O=greench-ai" \
             -addext "keyUsage=critical,digitalSignature" \
             -addext "extendedKeyUsage=critical,codeSigning"
-          openssl pkcs12 -export -out "$RUNNER_TEMP/selfsigned.p12" \
+          # macOS security(1) reads PKCS#12 with LibreSSL, which cannot parse OpenSSL 3's
+          # default AES-256-CBC/+PBKDF2 container: "MAC verification failed during PKCS12
+          # import". -legacy emits the older 3DES/PKCS#12-v1 form it understands, and -macalg
+          # sha1 matches it.
+          openssl pkcs12 -export -macalg sha1 -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES \
+            -out "$RUNNER_TEMP/selfsigned.p12" \
             -inkey "$RUNNER_TEMP/key.pem" -in "$RUNNER_TEMP/cert.pem" \
             -passout "pass:selfsigned"
           security import "$RUNNER_TEMP/selfsigned.p12" -k "$KEYCHAIN" \
