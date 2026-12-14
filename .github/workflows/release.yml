@@ -107,6 +107,12 @@ jobs:
             -P "selfsigned" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: \
             -s -k "$KPASS" "$KEYCHAIN" >/dev/null
+          # electron-builder only accepts an identity whose trust evaluates cleanly;
+          # a fresh self-signed cert reports CSSMERR_TP_NOT_TRUSTED and signing is
+          # silently skipped. Mark it trusted for code signing in this keychain, and
+          # default-trust it so no UI prompt is possible on a headless runner.
+          security add-trusted-cert -d -r trustRoot -p codeSign -k "$KEYCHAIN" \
+            "$RUNNER_TEMP/cert.pem"
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           echo "OA_MAC_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
           # Name the identity so a signing failure is loud, not a silent skip.
