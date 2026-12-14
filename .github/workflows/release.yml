@@ -24,7 +24,7 @@ jobs:
             platform: win
             target: "nsis zip"
             artifact: windows
-          - os: macos-14
+          - os: macos-latest
             platform: mac
             target: "dmg zip --x64 --arm64"
             artifact: macos
