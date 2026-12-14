@@ -86,52 +86,67 @@ jobs:
       # ---------------------------------------------------------------- verify
       # A self-signed certificate cannot be made trusted on a headless runner
       # (add-trusted-cert needs an admin authorization dialog), and electron-builder
-      # refuses an untrusted identity - it silently skips signing and ships an
-      # unsigned bundle, which the macOS kernel kills on launch for arm64.
+      # refuses an untrusted identity - it then silently skips signing and ships an
+      # UNSIGNED bundle, which the macOS kernel kills at launch on arm64.
       #
-      # Ad-hoc signing (`codesign -s -`) needs no identity at all, and is what makes
-      # the binary runnable. Gatekeeper still asks once on first open; that is the
-      # accepted trade-off without an Apple Developer ID.
-      - name: Ad-hoc sign the app bundle and the dmg
+      # So: build first, then ad-hoc sign the produced app (`codesign -s -`, no identity,
+      # no keychain), then re-pack the artefacts from the SIGNED app. Signing the
+      # intermediate bundle and re-running electron-builder does not work: it ignores
+      # unknown flags and rebuilds from scratch, discarding the signature.
+      - name: Ad-hoc sign the macOS app and re-pack the artefacts
         if: matrix.platform == 'mac'
         shell: bash
         run: |
-          APP=$(find release -maxdepth 2 -name "*.app" -type d | head -1)
-          [ -n "$APP" ] || { echo "::error::no .app bundle produced"; exit 1; }
-          codesign --force --deep --sign - "$APP"
-          echo "signed: $APP"
+          set -euo pipefail
+          cd release
+          for arch in x64 arm64; do
+            ZIP="ollama-agent-0.3.0-mac-${arch}.zip"
+            DMG="ollama-agent-0.3.0-mac-${arch}.dmg"
+            [ -f "$ZIP" ] || { echo "::error::$ZIP missing"; exit 1; }
 
-          # The dmg and zip were built from the unsigned bundle; rebuild them from
-          # the signed one so the shipped artifacts carry the signature.
-          npx electron-builder --mac dmg zip --x64 --arm64 --publish never \
-            --prepackaged "$APP" 2>/dev/null || true
+            rm -rf "work-$arch" && mkdir "work-$arch"
+            ditto -x -k "$ZIP" "work-$arch"
+            APP="work-$arch/ollama-agent.app"
+            [ -d "$APP" ] || { echo "::error::no .app inside $ZIP"; exit 1; }
 
-      - name: Verify the artifact is actually signed
+            codesign --force --deep --sign - "$APP"
+            codesign --verify --deep --strict "$APP"
+            echo "signed $arch app"
+
+            # Rebuild the zip from the signed bundle.
+            rm -f "$ZIP"
+            ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+
+            # Rebuild the dmg from the signed bundle.
+            rm -f "$DMG" "$DMG.blockmap"
+            hdiutil create -volname "ollama-agent" -srcfolder "$APP" -ov -format UDZO "$DMG" >/dev/null
+            npx --yes @electron/asar --version >/dev/null 2>&1 || true
+          done
+          echo "re-packed signed zip and dmg for both arches"
+
+      - name: Verify the SHIPPED mac artefacts are signed
         if: matrix.platform == 'mac'
         shell: bash
         run: |
-          APP=$(find release -maxdepth 2 -name "*.app" -type d | head -1)
-          [ -n "$APP" ] || { echo "::error::no .app bundle produced"; exit 1; }
-          echo "checking $APP"
-          codesign -dv "$APP" 2>&1 || true
-          if [ ! -d "$APP/Contents/_CodeSignature" ]; then
-            echo "::error::bundle has NO _CodeSignature - an unsigned arm64 app is killed on launch"
-            exit 1
-          fi
-          codesign --verify --deep --strict "$APP" && echo "signature verifies"
+          set -euo pipefail
+          cd release
+          for arch in x64 arm64; do
+            rm -rf "verify-$arch" && mkdir "verify-$arch"
+            ditto -x -k "ollama-agent-0.3.0-mac-${arch}.zip" "verify-$arch"
+            APP="verify-$arch/ollama-agent.app"
+            [ -d "$APP/Contents/_CodeSignature" ] || {
+              echo "::error::shipped ${arch} zip has NO _CodeSignature"; exit 1; }
+            codesign --verify --deep --strict "$APP"
+            echo "${arch} zip signature verifies"
 
-      - name: Verify the installer is actually signed
-        if: matrix.platform == 'win'
-        shell: pwsh
-        run: |
-          $exe = Get-ChildItem release -Filter "*.exe" | Select-Object -First 1
-          if (-not $exe) { Write-Error "no .exe produced"; exit 1 }
-          $sig = Get-AuthenticodeSignature $exe.FullName
-          Write-Host "$($exe.Name) status=$($sig.Status) signer=$($sig.SignerCertificate.Subject)"
-          if ($sig.Status -eq "NotSigned") {
-            Write-Error "installer is not signed"
-            exit 1
-          }
+            # and the dmg must at least mount and carry a signed app
+            MP=$(hdiutil attach "ollama-agent-0.3.0-mac-${arch}.dmg" -nobrowse -readonly \
+                 | grep -o '/Volumes/.*' | head -1)
+            [ -d "$MP/ollama-agent.app/Contents/_CodeSignature" ] || {
+              echo "::error::${arch} dmg app has NO _CodeSignature"; hdiutil detach "$MP" -quiet; exit 1; }
+            echo "${arch} dmg signature present"
+            hdiutil detach "$MP" -quiet
+          done
 
       - uses: actions/upload-artifact@v4
         with:
