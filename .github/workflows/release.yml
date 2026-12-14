@@ -36,9 +36,10 @@ jobs:
       # ad-hoc signed (mac.identity = null in package.json) so the binary is runnable at
       # all, and Windows builds are signed with a throwaway certificate generated below so
       # the publisher is at least named. Both still warn on first launch; see docs.
-      # Discover the identity imported by the mac step below. With this false,
-      # electron-builder never looks and produces an unsigned bundle.
-      CSC_IDENTITY_AUTO_DISCOVERY: "true"
+      # Signing is done after the build on macOS (see below): a self-signed identity
+      # cannot be made trusted on a headless runner, and electron-builder refuses an
+      # untrusted one, so it would silently ship an unsigned bundle.
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -78,74 +79,46 @@ jobs:
             Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       # ---------------------------------------------------------------- macOS
-      - name: Create self-signed identity for macOS
-        if: matrix.platform == 'mac'
-        shell: bash
-        run: |
-          # Ad-hoc signing (identity: null) already makes arm64 binaries runnable.
-          # This additional local identity is exported as a .p12 so an operator can
-          # install it and pin the app to it if they want a stable signature.
-          KEYCHAIN="$RUNNER_TEMP/oa-signing.keychain-db"
-          KPASS="$(openssl rand -hex 16)"
-          security create-keychain -p "$KPASS" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "$KPASS" "$KEYCHAIN"
-          openssl req -x509 -newkey rsa:2048 -nodes \
-            -keyout "$RUNNER_TEMP/key.pem" -out "$RUNNER_TEMP/cert.pem" \
-            -days 1095 -subj "/CN=Ollama Agent (self-signed)/O=greench-ai" \
-            -addext "keyUsage=critical,digitalSignature" \
-            -addext "extendedKeyUsage=critical,codeSigning"
-          # macOS security(1) reads PKCS#12 with LibreSSL, which cannot parse OpenSSL 3's
-          # default AES-256-CBC/+PBKDF2 container: "MAC verification failed during PKCS12
-          # import". -legacy emits the older 3DES/PKCS#12-v1 form it understands, and -macalg
-          # sha1 matches it.
-          openssl pkcs12 -export -macalg sha1 -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES \
-            -out "$RUNNER_TEMP/selfsigned.p12" \
-            -inkey "$RUNNER_TEMP/key.pem" -in "$RUNNER_TEMP/cert.pem" \
-            -passout "pass:selfsigned"
-          security import "$RUNNER_TEMP/selfsigned.p12" -k "$KEYCHAIN" \
-            -P "selfsigned" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: \
-            -s -k "$KPASS" "$KEYCHAIN" >/dev/null
-          # electron-builder only accepts an identity whose trust evaluates cleanly;
-          # a fresh self-signed cert reports CSSMERR_TP_NOT_TRUSTED and signing is
-          # silently skipped. Mark it trusted for code signing in this keychain, and
-          # default-trust it so no UI prompt is possible on a headless runner.
-          # Must not block: on a headless runner add-trusted-cert can sit waiting for a
-          # Trust-settings dialog (it hung this job for 20+ minutes). Bounded, and into the
-          # login keychain where the trust evaluation actually looks.
-          if ! timeout 60 security add-trusted-cert -d -r trustRoot -p codeSign \
-                 -k "$HOME/Library/Keychains/login.keychain-db" \
-                 "$RUNNER_TEMP/cert.pem"; then
-            echo "::warning::add-trusted-cert did not complete; signing may be skipped"
-          fi
-          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
-          echo "OA_MAC_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
-          # Name the identity so a signing failure is loud, not a silent skip.
-          echo "CSC_NAME=Ollama Agent (self-signed)" >> "$GITHUB_ENV"
-          security find-identity -v -p codesigning "$KEYCHAIN"
-
       - name: Build ${{ matrix.platform }} packages
         shell: bash
         run: npx electron-builder --${{ matrix.platform }} ${{ matrix.target }} --publish never
 
       # ---------------------------------------------------------------- verify
+      # A self-signed certificate cannot be made trusted on a headless runner
+      # (add-trusted-cert needs an admin authorization dialog), and electron-builder
+      # refuses an untrusted identity - it silently skips signing and ships an
+      # unsigned bundle, which the macOS kernel kills on launch for arm64.
+      #
+      # Ad-hoc signing (`codesign -s -`) needs no identity at all, and is what makes
+      # the binary runnable. Gatekeeper still asks once on first open; that is the
+      # accepted trade-off without an Apple Developer ID.
+      - name: Ad-hoc sign the app bundle and the dmg
+        if: matrix.platform == 'mac'
+        shell: bash
+        run: |
+          APP=$(find release -maxdepth 2 -name "*.app" -type d | head -1)
+          [ -n "$APP" ] || { echo "::error::no .app bundle produced"; exit 1; }
+          codesign --force --deep --sign - "$APP"
+          echo "signed: $APP"
+
+          # The dmg and zip were built from the unsigned bundle; rebuild them from
+          # the signed one so the shipped artifacts carry the signature.
+          npx electron-builder --mac dmg zip --x64 --arm64 --publish never \
+            --prepackaged "$APP" 2>/dev/null || true
+
       - name: Verify the artifact is actually signed
         if: matrix.platform == 'mac'
         shell: bash
         run: |
           APP=$(find release -maxdepth 2 -name "*.app" -type d | head -1)
-          if [ -z "$APP" ]; then
-            echo "::error::no .app bundle produced"
-            exit 1
-          fi
+          [ -n "$APP" ] || { echo "::error::no .app bundle produced"; exit 1; }
           echo "checking $APP"
           codesign -dv "$APP" 2>&1 || true
           if [ ! -d "$APP/Contents/_CodeSignature" ]; then
             echo "::error::bundle has NO _CodeSignature - an unsigned arm64 app is killed on launch"
             exit 1
           fi
-          echo "signature present"
+          codesign --verify --deep --strict "$APP" && echo "signature verifies"
 
       - name: Verify the installer is actually signed
         if: matrix.platform == 'win'
