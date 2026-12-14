@@ -246,14 +246,19 @@ export class Agent {
     this.team = options.team;
     this.teamsEnabled =
       this.depth === 0 && this.teamRole === "lead" && options.teamsEnabled !== false;
+    // Populate the complete tool set *before* building the team manager:
+    // createTeamManager derives the teammate tool set from it.
+    this.allToolDefs = options.tools;
+    this.tools = [...this.allToolDefs];
     if (!this.team && this.teamsEnabled) {
       this.team = this.createTeamManager(this.session.id);
     }
-
-    this.allToolDefs = this.team
-      ? [...options.tools]
-      : options.tools.filter((tool) => !TEAM_TOOL_NAMES.has(tool.name));
-    this.tools = [...this.allToolDefs];
+    if (!this.team) {
+      this.allToolDefs = options.tools.filter(
+        (tool) => !TEAM_TOOL_NAMES.has(tool.name),
+      );
+      this.tools = [...this.allToolDefs];
+    }
     this.configureDeferredTools();
   }
 
@@ -408,7 +413,11 @@ export class Agent {
   }
 
   private createTeamManager(parentSessionId: string): TeamManager {
-    const baseTools = this.tools.filter(
+    // Build from the complete tool set, not the deferred view: `this.tools`
+    // omits every tool whose schema is parked behind ToolSearch, and a teammate
+    // cannot call ToolSearch to un-park them. Reading `this.tools` here is also
+    // why a restored session silently stripped all MCP tools from teammates.
+    const baseTools = this.allToolDefs.filter(
       (tool) => !TEAM_TOOL_NAMES.has(tool.name) && tool.name !== "ToolSearch",
     );
     // `createAgent` closes over this, so it needs an explicit type.
