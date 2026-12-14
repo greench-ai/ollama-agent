@@ -92,7 +92,7 @@
       "hardenedRuntime": false,
       "gatekeeperAssess": false,
       "artifactName": "${productName}-${version}-mac-${arch}.${ext}",
-      "identity": null
+      "type": "distribution"
     }
   },
   "devDependencies": {

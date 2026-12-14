@@ -36,7 +36,9 @@ jobs:
       # ad-hoc signed (mac.identity = null in package.json) so the binary is runnable at
       # all, and Windows builds are signed with a throwaway certificate generated below so
       # the publisher is at least named. Both still warn on first launch; see docs.
-      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      # Discover the identity imported by the mac step below. With this false,
+      # electron-builder never looks and produces an unsigned bundle.
+      CSC_IDENTITY_AUTO_DISCOVERY: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -107,6 +109,9 @@ jobs:
             -s -k "$KPASS" "$KEYCHAIN" >/dev/null
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           echo "OA_MAC_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          # Name the identity so a signing failure is loud, not a silent skip.
+          echo "CSC_NAME=Ollama Agent (self-signed)" >> "$GITHUB_ENV"
+          security find-identity -v -p codesigning "$KEYCHAIN"
 
       - name: Build ${{ matrix.platform }} packages
         shell: bash
