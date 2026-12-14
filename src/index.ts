@@ -21,6 +21,8 @@ import type {
 } from "./core/types.ts";
 import { OllamaProvider } from "./core/ollama.ts";
 import { LlamaCppProvider } from "./core/llama-cpp.ts";
+import { MultiProvider } from "./core/provider-registry.ts";
+import { backendsFromEnv } from "./core/settings.ts";
 import {
   PERMISSION_MODES,
   PermissionEngine,
@@ -227,10 +229,17 @@ async function main(): Promise<void> {
     providerName === "llamacpp" ? "http://127.0.0.1:8080" : "http://127.0.0.1:11434";
   const host = options.host ?? process.env.OLLAMA_HOST ?? defaultHost;
   const apiKey = options.apiKey ?? process.env.OLLAMA_API_KEY;
+
+  // Several backends may be configured at once; when they are, every model is
+  // offered as <backend>@<model>. With none configured, keep the single
+  // --provider behaviour so existing scripts do not change.
+  const configured = backendsFromEnv();
   const provider: Provider =
-    providerName === "llamacpp"
-      ? new LlamaCppProvider({ host, apiKey, model: options.model })
-      : new OllamaProvider({ host, apiKey });
+    configured.length > 0
+      ? new MultiProvider({ backends: configured })
+      : providerName === "llamacpp"
+        ? new LlamaCppProvider({ host, apiKey, model: options.model })
+        : new OllamaProvider({ host, apiKey });
 
   let models: ModelInfo[] = [];
   try {
