@@ -383,14 +383,27 @@ export class LlamaCppProvider implements Provider {
           n_params?: unknown;
           size?: unknown;
         };
+        /** Router mode: per-model measured memory, including the real n_ctx. */
+        memory?: {
+          status?: unknown;
+          min?: { n_ctx?: unknown; devices?: unknown[] };
+        };
       }>;
     };
     const models = (body.data ?? [])
-      .filter((entry): entry is { id: string; meta?: Record<string, unknown> } =>
-        typeof entry.id === "string",
+      .filter(
+        (
+          entry,
+        ): entry is {
+          id: string;
+          meta?: Record<string, unknown>;
+          memory?: { min?: { n_ctx?: unknown } };
+        } => typeof entry.id === "string",
       )
       .map((entry) => {
-        const nCtx = entry.meta?.n_ctx;
+        // Router mode reports n_ctx under memory.min (meta is absent); a plain
+        // single-model server reports it under meta.
+        const nCtx = entry.meta?.n_ctx ?? entry.memory?.min?.n_ctx;
         return {
           name: entry.id,
           parameterSize:
@@ -407,9 +420,25 @@ export class LlamaCppProvider implements Provider {
 
   async contextWindow(model: string): Promise<number | undefined> {
     if (this.contextCache.has(model)) return this.contextCache.get(model);
+
+    // /v1/models first: in router mode /props returns n_ctx = 0 and reports
+    // `role: router`, so it cannot describe an individual model. Each entry in
+    // /v1/models carries `memory.min.n_ctx`, which is the per-model value.
+    try {
+      const models = await this.listModels();
+      const match = models.find((entry) => entry.name === model);
+      if (match?.contextWindow) {
+        this.contextCache.set(model, match.contextWindow);
+        return match.contextWindow;
+      }
+    } catch {
+      // fall through to /props
+    }
+
     try {
       const response = await this.fetch("/props", { method: "GET" });
       const body = (await response.json()) as {
+        role?: unknown;
         default_generation_settings?: { n_ctx?: unknown };
       };
       const value = contextWindowFromProps(body);

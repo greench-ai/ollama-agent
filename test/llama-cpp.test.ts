@@ -203,3 +203,43 @@ async function collect(
     globalThis.fetch = original;
   }
 }
+
+test("router mode: n_ctx comes from memory.min, not /props", async () => {
+  // In router mode /props reports role=router and n_ctx=0. The per-model value
+  // lives in /v1/models under memory.min.n_ctx.
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v1/models") {
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: "ablit",
+              memory: { status: "measured", min: { n_ctx: 131072 } },
+            },
+            { id: "gsq", memory: { status: "measured", min: { n_ctx: 131072 } } },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.pathname === "/props") {
+      return new Response(
+        JSON.stringify({ role: "router", default_generation_settings: { n_ctx: 0 } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("{}", { status: 200 });
+  }) as unknown as typeof fetch;
+
+  try {
+    const provider = new LlamaCppProvider({ host: "http://router.test" });
+    const models = await provider.listModels();
+    assert.equal(models.length, 2);
+    assert.equal(models[0].contextWindow, 131072);
+    assert.equal(await provider.contextWindow("ablit"), 131072);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
