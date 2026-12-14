@@ -16,22 +16,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            platform: linux
-            target: "AppImage deb"
-            artifact: linux
-          - os: windows-latest
-            platform: win
-            target: "nsis zip"
-            artifact: windows
-          - os: macos-latest
-            platform: mac
-            target: "dmg zip --x64 --arm64"
-            artifact: macos
+        - os: ubuntu-latest
+          platform: linux
+          target: "AppImage deb"
+          artifact: linux
+        - os: windows-latest
+          platform: win
+          target: "nsis zip"
+          artifact: windows
+        # macos-14 stopped getting a runner assigned (jobs cancelled after 1s with an
+        # empty runner_name); macos-latest provisions normally.
+        - os: macos-latest
+          platform: mac
+          target: "dmg zip --x64 --arm64"
+          artifact: macos
     runs-on: ${{ matrix.os }}
     env:
-      # Unsigned builds by default; provide CSC_LINK/CSC_KEY_PASSWORD (and
-      # Apple credentials) as repository secrets to sign and notarize.
+      # Self-signed, not Apple-notarised: there is no Developer ID here. macOS builds are
+      # ad-hoc signed (mac.identity = null in package.json) so the binary is runnable at
+      # all, and Windows builds are signed with a throwaway certificate generated below so
+      # the publisher is at least named. Both still warn on first launch; see docs.
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
     steps:
       - uses: actions/checkout@v4
@@ -46,9 +50,94 @@ jobs:
       - name: Bundle Electron main and preload
         shell: bash
         run: npm run electron:build
+
+      # ---------------------------------------------------------------- Windows
+      - name: Create self-signed code-signing certificate
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: |
+          $cert = New-SelfSignedCertificate `
+            -Type CodeSigningCert `
+            -Subject "CN=Ollama Agent (self-signed), O=greench-ai" `
+            -KeyUsage DigitalSignature `
+            -FriendlyName "Ollama Agent self-signed" `
+            -CertStoreLocation "Cert:\CurrentUser\My" `
+            -NotAfter (Get-Date).AddYears(3) `
+            -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3","2.5.29.19={text}")
+          $pfx = Join-Path $env:RUNNER_TEMP "selfsigned.pfx"
+          $pwd = ConvertTo-SecureString -String "ollama-agent-ci" -Force -AsPlainText
+          Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $pwd | Out-Null
+          # electron-builder wants base64 in CSC_LINK and the password in CSC_KEY_PASSWORD
+          "CSC_LINK=$([Convert]::ToBase64String([IO.File]::ReadAllBytes($pfx)))" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CSC_KEY_PASSWORD=ollama-agent-ci" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SIGN_CERT_THUMBPRINT=$($cert.Thumbprint)" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # ---------------------------------------------------------------- macOS
+      - name: Create self-signed identity for macOS
+        if: matrix.platform == 'mac'
+        shell: bash
+        run: |
+          # Ad-hoc signing (identity: null) already makes arm64 binaries runnable.
+          # This additional local identity is exported as a .p12 so an operator can
+          # install it and pin the app to it if they want a stable signature.
+          KEYCHAIN="$RUNNER_TEMP/oa-signing.keychain-db"
+          KPASS="$(openssl rand -hex 16)"
+          security create-keychain -p "$KPASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KPASS" "$KEYCHAIN"
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$RUNNER_TEMP/key.pem" -out "$RUNNER_TEMP/cert.pem" \
+            -days 1095 -subj "/CN=Ollama Agent (self-signed)/O=greench-ai" \
+            -addext "keyUsage=critical,digitalSignature" \
+            -addext "extendedKeyUsage=critical,codeSigning"
+          openssl pkcs12 -export -out "$RUNNER_TEMP/selfsigned.p12" \
+            -inkey "$RUNNER_TEMP/key.pem" -in "$RUNNER_TEMP/cert.pem" \
+            -passout "pass:selfsigned"
+          security import "$RUNNER_TEMP/selfsigned.p12" -k "$KEYCHAIN" \
+            -P "selfsigned" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KPASS" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          echo "OA_MAC_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+
       - name: Build ${{ matrix.platform }} packages
         shell: bash
         run: npx electron-builder --${{ matrix.platform }} ${{ matrix.target }} --publish never
+
+      # ---------------------------------------------------------------- verify
+      - name: Verify the artifact is actually signed
+        if: matrix.platform == 'mac'
+        shell: bash
+        run: |
+          APP=$(find release -maxdepth 2 -name "*.app" -type d | head -1)
+          if [ -z "$APP" ]; then
+            echo "::error::no .app bundle produced"
+            exit 1
+          fi
+          echo "checking $APP"
+          codesign -dv "$APP" 2>&1 || true
+          if [ ! -d "$APP/Contents/_CodeSignature" ]; then
+            echo "::error::bundle has NO _CodeSignature - an unsigned arm64 app is killed on launch"
+            exit 1
+          fi
+          echo "signature present"
+
+      - name: Verify the installer is actually signed
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem release -Filter "*.exe" | Select-Object -First 1
+          if (-not $exe) { Write-Error "no .exe produced"; exit 1 }
+          $sig = Get-AuthenticodeSignature $exe.FullName
+          Write-Host "$($exe.Name) status=$($sig.Status) signer=$($sig.SignerCertificate.Subject)"
+          if ($sig.Status -eq "NotSigned") {
+            Write-Error "installer is not signed"
+            exit 1
+          }
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
