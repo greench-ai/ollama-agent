@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
@@ -28,7 +29,30 @@ import { loadMcpConfig } from "./mcp/config.ts";
 import { McpManager } from "./mcp/manager.ts";
 import { allTools } from "./tools/index.ts";
 
-const VERSION = "0.2.2";
+/**
+ * Read from package.json rather than duplicated here: a stale literal made
+ * `--version` disagree with the released artifact, which is exactly what the
+ * auto-updater compares.
+ */
+function readVersion(): string {
+  try {
+    const here = path.dirname(pathToFileURL(process.argv[1] ?? "").pathname);
+    // Works for both dist/acp.mjs (../package.json) and src/acp.ts (../package.json).
+    for (const candidate of [
+      path.join(here, "..", "package.json"),
+      path.join(here, "package.json"),
+    ]) {
+      const raw = readFileSync(candidate, "utf8");
+      const parsed = JSON.parse(raw) as { version?: unknown };
+      if (typeof parsed.version === "string") return parsed.version;
+    }
+  } catch {
+    // Fall through to the released default below.
+  }
+  return "0.3.0";
+}
+
+const VERSION = readVersion();
 const PROTOCOL_VERSION = 1;
 
 interface AcpOptions {
