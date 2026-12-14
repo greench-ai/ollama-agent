@@ -148,6 +148,19 @@ jobs:
             hdiutil detach "$MP" -quiet
           done
 
+      - name: Verify the installer is actually signed
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem release -Filter "*.exe" | Select-Object -First 1
+          if (-not $exe) { Write-Error "no .exe produced"; exit 1 }
+          $sig = Get-AuthenticodeSignature $exe.FullName
+          Write-Host "$($exe.Name) status=$($sig.Status) signer=$($sig.SignerCertificate.Subject)"
+          if ($sig.Status -eq "NotSigned") {
+            Write-Error "installer is not signed"
+            exit 1
+          }
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
