@@ -6,8 +6,14 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { Agent, type AgentEvent } from "./core/agent.ts";
 import { MAX_IMAGES, validateImageAttachment } from "./core/images.ts";
-import type { FileAttachment, ImageAttachment } from "./core/types.ts";
+import type {
+  FileAttachment,
+  ImageAttachment,
+  Provider,
+} from "./core/types.ts";
 import { OllamaProvider } from "./core/ollama.ts";
+import { MultiProvider } from "./core/provider-registry.ts";
+import { backendsFromEnv } from "./core/settings.ts";
 import {
   PERMISSION_MODES,
   PermissionEngine,
@@ -197,10 +203,18 @@ async function main(): Promise<void> {
     await readFile(new URL("../package.json", import.meta.url), "utf8"),
   ) as { version?: string };
   const appVersion = packageJson.version ?? "0.0.0";
-  const provider = new OllamaProvider({
-    host: options.host ?? process.env.OLLAMA_HOST ?? "http://127.0.0.1:11434",
-    apiKey: options.apiKey ?? process.env.OLLAMA_API_KEY,
-  });
+  // Multi-backend when configured, exactly as the CLI does. Without this the server could
+  // only reach one Ollama endpoint and ignored OLLAMA_AGENT_BACKENDS entirely, so a model
+  // name like "cpp@gsq" (which is only meaningful to MultiProvider) went to Ollama raw and
+  // came back "invalid model name".
+  const configuredBackends = backendsFromEnv();
+  const provider: Provider =
+    configuredBackends.length > 0
+      ? new MultiProvider({ backends: configuredBackends })
+      : new OllamaProvider({
+          host: options.host ?? process.env.OLLAMA_HOST ?? "http://127.0.0.1:11434",
+          apiKey: options.apiKey ?? process.env.OLLAMA_API_KEY,
+        });
 
   let settings = await loadSettings();
   const models = await provider.listModels();
