@@ -62,6 +62,8 @@ import { McpManager } from "./mcp/manager.ts";
 import { allTools } from "./tools/index.ts";
 
 interface ServerOptions {
+  /** Optional bearer token required on /api/*. */
+  authToken?: string;
   port: number;
   bind: string;
   host?: string;
@@ -94,6 +96,9 @@ function parseOptions(argv: string[]): ServerOptions {
       case "--port":
         options.port = Number(take(index, arg));
         index += 1;
+        break;
+      case "--auth-token":
+        options.authToken = take(index, arg);
         break;
       case "--bind":
         options.bind = take(index, arg);
@@ -137,7 +142,11 @@ function parseOptions(argv: string[]): ServerOptions {
       case "-h":
         console.log(`ollama-agent server
 
-  node src/server.ts [--port 4317] [--bind 127.0.0.1] [--model NAME]
+  node src/server.ts [--port 4317] [--bind 127.0.0.1] [--model NAME] [--auth-token TOKEN]
+
+  --auth-token, or OLLAMA_AGENT_SERVER_TOKEN in the environment, requires
+  "Authorization: Bearer <token>" on every /api/* request. Use it whenever the
+  server binds to anything other than 127.0.0.1.
                      [--host URL] [--api-key KEY] [--cwd DIR]
                      [--mode default|acceptEdits|plan|bypassPermissions]
                      [--mcp-config PATH] [--no-mcp]
@@ -183,6 +192,7 @@ function json(response: ServerResponse, status: number, value: unknown): void {
 
 async function main(): Promise<void> {
   const options = parseOptions(process.argv.slice(2));
+  if (!options.authToken) options.authToken = process.env.OLLAMA_AGENT_SERVER_TOKEN;
   const packageJson = JSON.parse(
     await readFile(new URL("../package.json", import.meta.url), "utf8"),
   ) as { version?: string };
@@ -474,6 +484,20 @@ async function main(): Promise<void> {
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
     try {
+      // Bearer-token gate for /api/*. Without it any tailnet peer could drive the agent:
+      // the server has no other authentication and binds where it is told. Static assets
+      // stay open so the local web UI keeps working. The token comes from
+      // --auth-token / OLLAMA_AGENT_SERVER_TOKEN; when unset, behaviour is unchanged
+      // (loopback-only use).
+      if (options.authToken && url.pathname.startsWith("/api/")) {
+        const header = request.headers.authorization ?? "";
+        const expected = `Bearer ${options.authToken}`;
+        if (header !== expected) {
+          json(response, 401, { error: "unauthorized: missing or wrong bearer token" });
+          return;
+        }
+      }
+
       const staticFile = staticFiles[url.pathname];
       if (request.method === "GET" && staticFile) {
         const body = await readFile(path.join(webDir, staticFile));
