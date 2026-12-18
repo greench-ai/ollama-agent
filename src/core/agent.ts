@@ -23,7 +23,11 @@ import {
   builtinAgentDefinitions,
   type AgentDefinition,
 } from "./agent-definitions.ts";
-import { compactMessages, estimateMessages } from "./tokens.ts";
+import {
+  compactMessages,
+  estimateMessages,
+  estimateRequestOverhead,
+} from "./tokens.ts";
 import { Session } from "./session.ts";
 import { TeamManager, type TeamEvent } from "./team.ts";
 import { memberTeamTools, TEAM_TOOL_NAMES } from "../tools/team.ts";
@@ -141,6 +145,26 @@ const REPETITION_EXEMPT_TOOLS = new Set([
 
 /** Identical calls allowed before the harness intervenes on the next repeat. */
 const MAX_IDENTICAL_CALLS = 2;
+
+/**
+ * Does this provider error mean "the request was larger than the context window"?
+ *
+ * llama.cpp answers 400 with a body containing "exceeds the available context size";
+ * Ollama words it differently; some servers truncate instead and never error at all.
+ * Matching on the phrase rather than the status keeps this provider-agnostic - a 400
+ * can also mean a malformed request, and compacting for that would be wrong.
+ */
+function isContextOverflow(message: string): boolean {
+  const text = message.toLowerCase();
+  return (
+    text.includes("exceeds the available context size") ||
+    text.includes("context size") ||
+    text.includes("context length") ||
+    text.includes("too many tokens") ||
+    text.includes("maximum context") ||
+    text.includes("prompt is too long")
+  );
+}
 
 /** Key-order-independent JSON, so equal inputs always hash alike. */
 function stableStringify(value: unknown): string {
@@ -269,6 +293,62 @@ export class Agent {
   private contextBudget(): number {
     const window = this.effectiveNumCtx() ?? 32_768;
     return Math.max(4_000, Math.floor(window * 0.75));
+  }
+
+  /**
+   * Compact to `budget` tokens and report what was cut.
+   *
+   * `aggressive` runs a second pass against the truncated result: the first pass cuts
+   * oversized tool results to 4 000 characters, which is usually enough, but a session
+   * that overflowed the server's window needs the turns dropped too, not just the blobs.
+   */
+  private compactTo(
+    budget: number,
+    options: { aggressive?: boolean } = {},
+  ): void {
+    const compacted = compactMessages(this.messages, budget);
+    if (compacted.dropped === 0 && compacted.truncated === 0) return;
+
+    this.emitCompactionNotice(compacted);
+    this.messages = compacted.messages;
+
+    if (options.aggressive) {
+      // Second pass with a much tighter tool-result cap, because the first pass may have
+      // left enough bulk behind to overflow again.
+      const again = compactMessages(
+        this.messages.map((message) => ({
+          ...message,
+          content: message.content.map((block) =>
+            block.type === "tool_result" && block.content.length > 1_200
+              ? {
+                  ...block,
+                  content:
+                    block.content.slice(0, 1_200) +
+                    `\n\n[truncated ${block.content.length - 1_200} chars to fit the context window]`,
+                }
+              : block,
+          ),
+        })),
+        budget,
+      );
+      if (again.dropped > 0 || again.truncated > 0) {
+        this.emitCompactionNotice(again);
+        this.messages = again.messages;
+      }
+    }
+  }
+
+  private emitCompactionNotice(compacted: {
+    dropped: number;
+    truncated: number;
+  }): void {
+    const parts: string[] = [];
+    if (compacted.dropped) parts.push(`dropped ${compacted.dropped} old message(s)`);
+    if (compacted.truncated) parts.push(`truncated ${compacted.truncated} tool result(s)`);
+    this.onEvent({
+      type: "notice",
+      text: `Context budget reached: ${parts.join(", ")}.`,
+    });
   }
 
   /**
@@ -586,22 +666,27 @@ export class Agent {
       this.onEvent({ type: "session_title", title });
     }
 
+    // One overflow-forced compaction is allowed per run. Retrying forever on a request
+    // that cannot fit would spin; a single aggressive retry is enough because it halves
+    // the budget against the server's own reported window.
+    let retriedAfterOverflow = false;
+    /** Set once the summary turn has been offered, so it cannot repeat. */
+    let finalAnswerRequested = false;
+
     for (let turn = 0; turn < this.maxTurns; turn += 1) {
       metrics.turns += 1;
-      const compacted = compactMessages(this.messages, this.contextBudget());
-      if (compacted.dropped > 0 || compacted.truncated > 0) {
-        metrics.compactions += 1;
-        this.messages = compacted.messages;
-        const parts: string[] = [];
-        if (compacted.dropped) parts.push(`dropped ${compacted.dropped} old message(s)`);
-        if (compacted.truncated) parts.push(`truncated ${compacted.truncated} tool result(s)`);
-        this.onEvent({
-          type: "notice",
-          text: `Context budget reached: ${parts.join(", ")}.`,
-        });
-      }
-
       const tools = toolsForMode(this.tools, this.permissions.mode);
+      const schemas = tools.map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        inputSchema: tool.inputSchema,
+      }));
+
+      // The budget must cover everything sent, not just the conversation: the system
+      // prompt and every tool schema ride along on every request.
+      const overhead = estimateRequestOverhead(this.system, schemas);
+      this.compactTo(this.contextBudget() - overhead);
+
       const assistantBlocks: ContentBlock[] = [];
       const toolCalls: ToolCall[] = [];
       let text = "";
@@ -613,11 +698,7 @@ export class Agent {
         for await (const event of this.provider.chat({
           model: this.model,
           messages: this.messages,
-          tools: tools.map((tool) => ({
-            name: tool.name,
-            description: tool.description,
-            inputSchema: tool.inputSchema,
-          })),
+          tools: schemas,
           system: this.system,
           temperature: this.temperature,
           numCtx: this.effectiveNumCtx(),
@@ -644,6 +725,33 @@ export class Agent {
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+
+        // The provider rejected the request for context length. The estimator said it
+        // fit; the server disagreed. Compact hard against the *real* window and retry
+        // the same turn once. Without this the whole turn dies on a 400 and the user
+        // sees a raw HTTP error instead of an answer.
+        if (!retriedAfterOverflow && isContextOverflow(message)) {
+          retriedAfterOverflow = true;
+          const window = this.effectiveNumCtx() ?? 32_768;
+          // The estimator is the unreliable part, so use a conservative fraction of the
+          // window the server itself reported rather than a fraction of the estimate.
+          const hardBudget = Math.max(4_000, Math.floor(window * 0.5));
+          const before = this.messages.length;
+          this.compactTo(hardBudget - estimateRequestOverhead(this.system, schemas), {
+            aggressive: true,
+          });
+          const dropped = before - this.messages.length;
+          this.onEvent({
+            type: "notice",
+            text:
+              `Context overflowed the server's ${window.toLocaleString()}-token window ` +
+              `(the token estimate runs low on tool-heavy content). ` +
+              `Compacted ${dropped} message(s) more aggressively and retrying the turn.`,
+          });
+          metrics.compactions += 1;
+          continue;
+        }
+
         this.onEvent({ type: "error", message });
         await finishTelemetry("error", message);
         throw error;
@@ -702,11 +810,97 @@ export class Agent {
       void stopReason;
     }
 
+    // The turn budget is exhausted. Stopping here loses whatever the model had learned
+    // in those turns: the user gets a notice and no answer, which reads as a crash even
+    // though the work was done. Give the model one final turn with tools withheld so it
+    // must summarise. `toolsForMode` cannot do that, so the schema list is empty and the
+    // instruction says why - a model that asked to keep working gets a clear reason.
+    if (!finalAnswerRequested) {
+      finalAnswerRequested = true;
+      const finalTurn = await this.requestFinalAnswer();
+      if (finalTurn) {
+        await finishTelemetry("end_turn");
+        this.onEvent({ type: "turn_end" });
+        return;
+      }
+    }
+
     await finishTelemetry("max_turns");
     this.onEvent({
       type: "notice",
       text: `Stopped after ${this.maxTurns} turns without a final answer.`,
     });
+  }
+
+  /**
+   * Ask the model to summarise, with no tools offered.
+   *
+   * Returns true if it produced text. One attempt only: if the model still tries to
+   * call tools with none available, the caller falls through to the max-turns notice
+   * rather than looping.
+   */
+  private async requestFinalAnswer(): Promise<boolean> {
+    this.onEvent({
+      type: "notice",
+      text:
+        `Reached the ${this.maxTurns}-turn budget with work still in progress. ` +
+        `Asking for a summary now; tool use is disabled for this turn.`,
+    });
+
+    this.messages.push({
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text:
+            `[Harness notice: the ${this.maxTurns}-turn limit for this run has been reached, ` +
+            `so no further tool calls can run. Do not ask to continue the work. ` +
+            `Summarise what you found, what you changed, what remains unfinished and ` +
+            `anything the user must know to pick this up. Answer with prose only.]`,
+        },
+      ],
+    });
+    const noticeMessage = this.messages[this.messages.length - 1];
+    await this.session.appendMessage(noticeMessage);
+
+    let text = "";
+    let thinking = "";
+    try {
+      for await (const event of this.provider.chat({
+        model: this.model,
+        messages: this.messages,
+        tools: [],
+        system: this.system,
+        temperature: this.temperature,
+        numCtx: this.effectiveNumCtx(),
+        think: this.think,
+        signal: this.signal,
+      })) {
+        if (event.type === "text") {
+          text += event.text;
+          this.onEvent({ type: "text", text: event.text });
+        } else if (event.type === "thinking") {
+          thinking += event.text;
+          this.onEvent({ type: "thinking", text: event.text });
+        }
+      }
+    } catch (error) {
+      this.onEvent({
+        type: "notice",
+        text: `Summary request failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+      return false;
+    }
+
+    const blocks: ContentBlock[] = [];
+    if (thinking.trim()) blocks.push({ type: "thinking", thinking });
+    if (text.trim()) blocks.push({ type: "text", text });
+    if (blocks.length === 0) return false;
+
+    const message: Message = { role: "assistant", content: blocks };
+    this.messages.push(message);
+    await this.session.appendMessage(message);
+    return true;
   }
 
   /**
