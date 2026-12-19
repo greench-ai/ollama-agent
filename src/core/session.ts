@@ -174,6 +174,37 @@ export class Session {
       return [];
     }
   }
+
+  /**
+   * Did this session end mid-turn?
+   *
+   * A transcript whose last record is an assistant `tool_use` with no following
+   * `tool_result` means the turn died before the tool reported: the process was killed,
+   * the connection dropped, or the server restarted. On 2026-12-19 that state sat in the
+   * UI for 90 minutes looking like a spinner, because nothing recorded that the turn was
+   * over.
+   *
+   * Only the last record matters, and only `tool_use` counts - a trailing assistant text
+   * message is a completed answer.
+   */
+  async endsMidTurn(): Promise<{ midTurn: boolean; toolNames: string[] }> {
+    try {
+      const text = await readFile(this.file, "utf8");
+      const lines = text.split("\n").filter((line) => line.trim());
+      if (lines.length === 0) return { midTurn: false, toolNames: [] };
+      const record = JSON.parse(lines[lines.length - 1]) as SessionRecord;
+      if (record.type !== "message") return { midTurn: false, toolNames: [] };
+      const message = record.message;
+      if (message.role !== "assistant") return { midTurn: false, toolNames: [] };
+      const toolNames = message.content
+        .filter((block) => block.type === "tool_use")
+        .map((block) => (block.type === "tool_use" ? block.name : ""))
+        .filter(Boolean);
+      return { midTurn: toolNames.length > 0, toolNames };
+    } catch {
+      return { midTurn: false, toolNames: [] };
+    }
+  }
 }
 
 function newId(): string {

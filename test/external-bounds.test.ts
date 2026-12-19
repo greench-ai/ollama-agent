@@ -89,7 +89,7 @@ test("PDF extraction is bounded even when pdftotext never exits", async () => {
   const started = Date.now();
   await withHangingBinary("pdftotext", async () => {
     await assert.rejects(
-      () => readFileAttachment(pdf, path.dirname(pdf)),
+      () => readFileAttachment(pdf),
       (error: Error) => /pdftotext timed out|pdftotext failed|pdftotext produced/.test(error.message),
     );
   });

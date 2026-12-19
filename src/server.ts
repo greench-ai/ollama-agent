@@ -915,10 +915,25 @@ async function main(): Promise<void> {
           agent.session.model = loaded.model;
           await agent.refreshContextWindow();
         }
+        // A transcript that ends on an assistant tool_use with no tool_result is a turn
+        // that died mid-flight. Say so: otherwise the UI shows an indefinite spinner and
+        // the user has no way to tell it apart from work still in progress.
+        const trailing = await opened.endsMidTurn();
         json(response, 200, {
           ...statePayload(),
           title: loaded.title,
           messages: loaded.messages,
+          ...(trailing.midTurn
+            ? {
+                abortedTurn: {
+                  tools: trailing.toolNames,
+                  note:
+                    `This session's last turn ended before ${trailing.toolNames.join(", ")} ` +
+                    `reported a result - the process was killed or the server restarted. ` +
+                    `Nothing is still running; send a new message to continue.`,
+                },
+              }
+            : {}),
         });
         return;
       }

@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { TOOL_MARKER_ENV, sweepMarkedProcesses } from "./process-sweep.ts";
 import type { Tool, ToolResult } from "../core/types.ts";
 import { optionalNumber, optionalString, requireString, truncate } from "./shared.ts";
 
@@ -18,6 +20,11 @@ interface ProcessOutput {
    * this tool's control.
    */
   abandoned: boolean;
+  /**
+   * Names of descendants that had left the process group and were killed by the sweep.
+   * Non-empty means `kill(-pgid)` alone would have leaked them.
+   */
+  escaped: string[];
 }
 
 /** How long to wait for `close` after killing the process group, before giving up. */
@@ -37,9 +44,13 @@ function runCommand(
     // the direct bash, and a grandchild such as `ssh` survives holding the stdout pipe -
     // which means `close` never fires and the tool waits forever. That is exactly what
     // froze the session on 2026-12-19 for nearly two hours.
+    // Mark every descendant with a unique id. A group kill cannot reach a process that
+    // moved to another group - one did exactly that on 2026-12-19 and burned a core for
+    // 91 minutes - so the marker plus a /proc sweep is the reliable way to find it.
+    const markerId = randomUUID();
     const child = spawn("/bin/bash", ["-lc", command], {
       cwd,
-      env: process.env,
+      env: { ...process.env, [TOOL_MARKER_ENV]: markerId },
       detached: true,
     });
 
@@ -71,13 +82,19 @@ function runCommand(
       settled = true;
       clearTimeout(deadline);
       if (graceTimer) clearTimeout(graceTimer);
-      resolve({ code, signal, stdout, stderr, timedOut, abandoned });
+      resolve({ code, signal, stdout, stderr, timedOut, abandoned, escaped });
     };
+
+    let escaped: string[] = [];
 
     const deadline = setTimeout(() => {
       timedOut = true;
       terminate("SIGKILL");
-      // Do not trust `close` to arrive: a grandchild can hold the pipe open forever.
+      // Anything that left the process group survives the kill above. Sweep for the
+      // environment marker and kill those too, remembering their names.
+      const swept = sweepMarkedProcesses(markerId);
+      escaped = swept.names;
+      // Do not trust `close` to arrive: a descendant can hold the pipe open forever.
       // Wait a short grace period for a clean exit, then stop waiting regardless.
       graceTimer = setTimeout(() => settle(null, "SIGKILL", true), KILL_GRACE_MS);
     }, timeoutMs);
@@ -139,6 +156,13 @@ export const bashTool: Tool = {
       );
     } else if (result.timedOut) {
       sections.push(`Command timed out after ${timeout}ms and was killed.`);
+    }
+    if (result.escaped.length > 0) {
+      sections.push(
+        `Note: ${result.escaped.join(", ")} had left the command's process group and ` +
+          `would have survived the kill; the harness found and killed ` +
+          `${result.escaped.length === 1 ? "it" : "them"} by its own marker.`,
+      );
     }
     sections.push(`exit code: ${result.code ?? "signal " + (result.signal ?? "unknown")}`);
     if (result.stdout.trim()) sections.push(`stdout:\n${truncate(result.stdout, 40_000)}`);
