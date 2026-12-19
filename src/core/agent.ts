@@ -147,6 +147,15 @@ const REPETITION_EXEMPT_TOOLS = new Set([
 const MAX_IDENTICAL_CALLS = 2;
 
 /**
+ * How long a single tool call may run before the harness says so.
+ *
+ * Not a timeout - the Bash tool has its own. This is the difference between a slow tool
+ * and a frozen session being visible: before this existed, a call stuck on a dead socket
+ * produced no events for nearly two hours and the window simply stopped responding.
+ */
+const LONG_TOOL_NOTICE_MS = 60_000;
+
+/**
  * Does this provider error mean "the request was larger than the context window"?
  *
  * llama.cpp answers 400 with a body containing "exceeds the available context size";
@@ -1121,6 +1130,16 @@ export class Agent {
     let content: string;
     let isError = false;
     let images: ImageAttachment[] | undefined;
+    // A long tool call is indistinguishable from a freeze: on 2026-12-19 a Bash call
+    // sat on a dead ssh socket for 1h56m and the UI said nothing at all. Emit one notice
+    // while it runs, so silence means idle rather than stuck.
+    const watchdog = setTimeout(() => {
+      this.onEvent({
+        type: "notice",
+        text: `${tool.name} has been running for ${Math.round(LONG_TOOL_NOTICE_MS / 1000)}s with no result yet.`,
+      });
+    }, LONG_TOOL_NOTICE_MS);
+    watchdog.unref?.();
     try {
       const result = await tool.run(call.input, context);
       content = result.content;
@@ -1129,6 +1148,8 @@ export class Agent {
     } catch (error) {
       content = error instanceof Error ? error.message : String(error);
       isError = true;
+    } finally {
+      clearTimeout(watchdog);
     }
 
     if (isError && this.activeMetrics) this.activeMetrics.toolErrors += 1;
