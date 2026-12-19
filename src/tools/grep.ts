@@ -13,6 +13,9 @@ import {
   walkFiles,
 } from "./shared.ts";
 
+/** Upper bound on one ripgrep run; a huge tree or a network mount can run for hours. */
+const SEARCH_TIMEOUT_MS = 120_000;
+
 type OutputMode = "content" | "files_with_matches" | "count";
 
 interface GrepConfig {
@@ -51,22 +54,52 @@ function runRg(config: GrepConfig, cwd: string): Promise<RgOutput> {
   args.push("--", config.pattern, config.target);
 
   return new Promise((resolve) => {
-    const child = spawn("rg", args, { cwd });
+    // `rg` over a huge tree or a network mount can run for hours, and the promise used
+    // to settle only on `close`. Bound it: own process group, group kill, and a hard
+    // deadline after the kill as a backstop.
+    const child = spawn("rg", args, { cwd, detached: true });
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    let graceTimer: NodeJS.Timeout | undefined;
+
+    const killGroup = (): void => {
+      const pid = child.pid;
+      if (pid === undefined) return;
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* already gone */
+        }
+      }
+    };
+
+    const settle = (code: number | null, err: string, failed: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      if (graceTimer) clearTimeout(graceTimer);
+      resolve({ code, stdout, stderr: err, spawnFailed: failed });
+    };
+
+    const deadline = setTimeout(() => {
+      killGroup();
+      stderr += `\n[search timed out after ${SEARCH_TIMEOUT_MS}ms and was killed]`;
+      graceTimer = setTimeout(() => settle(null, stderr, false), 5_000);
+    }, SEARCH_TIMEOUT_MS);
+
     child.stdout.on("data", (chunk: Buffer) => {
       stdout += chunk.toString("utf8");
-      if (stdout.length > 8_000_000) child.kill("SIGKILL");
+      if (stdout.length > 8_000_000) killGroup();
     });
     child.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString("utf8");
     });
-    child.on("error", (error) =>
-      resolve({ code: null, stdout: "", stderr: String(error), spawnFailed: true }),
-    );
-    child.on("close", (code) =>
-      resolve({ code, stdout, stderr, spawnFailed: false }),
-    );
+    child.on("error", (error) => settle(null, String(error), true));
+    child.on("close", (code) => settle(code, stderr, false));
   });
 }
 

@@ -18,6 +18,8 @@ export const MAX_TEXT_ATTACHMENT_BYTES = 1_000_000;
 export const MAX_PDF_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const MAX_ATTACHMENTS = 8;
 const MAX_EXTRACTED_TEXT = 2_000_000;
+/** Upper bound on one pdftotext run. */
+const PDF_TIMEOUT_MS = 60_000;
 
 const TEXT_EXTENSIONS = new Set([
   "txt", "md", "markdown", "json", "jsonc", "yaml", "yml", "toml", "ini",
@@ -99,22 +101,66 @@ async function extractPdfText(
   await writeFile(input, buffer);
   try {
     const text = await new Promise<string>((resolve, reject) => {
+      // `pdftotext` on a malformed or enormous PDF can run for a very long time, and
+      // this promise settled only on `close`. Bound it the same way as the Bash tool:
+      // own process group, group kill, hard deadline after the kill.
       const child = spawn("pdftotext", ["-layout", input, output], {
         stdio: ["ignore", "ignore", "pipe"],
+        detached: true,
       });
       let errors = "";
+      let settled = false;
+      let graceTimer: NodeJS.Timeout | undefined;
+
+      const killGroup = (): void => {
+        const pid = child.pid;
+        if (pid === undefined) return;
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            /* already gone */
+          }
+        }
+      };
+
+      const fail = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        if (graceTimer) clearTimeout(graceTimer);
+        reject(error);
+      };
+
+      const deadline = setTimeout(() => {
+        killGroup();
+        graceTimer = setTimeout(
+          () =>
+            fail(
+              new Error(`pdftotext timed out after ${PDF_TIMEOUT_MS}ms and was killed.`),
+            ),
+          5_000,
+        );
+      }, PDF_TIMEOUT_MS);
+
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (chunk: string) => {
         errors += chunk;
       });
       child.on("error", (error) => {
-        reject(
+        fail(
           new Error(
             `PDF extraction requires pdftotext (${error.message}). Install poppler-utils.`,
           ),
         );
       });
       child.on("close", async (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        if (graceTimer) clearTimeout(graceTimer);
         if (code !== 0) {
           reject(new Error(`pdftotext failed: ${errors.slice(0, 200)}`));
           return;

@@ -11,6 +11,9 @@ import {
   walkFiles,
 } from "./shared.ts";
 
+/** Upper bound on one ripgrep run; a huge tree or a network mount can run for hours. */
+const SEARCH_TIMEOUT_MS = 120_000;
+
 const MAX_RESULTS = 500;
 
 export const globTool: Tool = {
@@ -44,23 +47,59 @@ export const globTool: Tool = {
     const matcher = globToRegExp(pattern);
 
     let matched = await new Promise<string[]>((resolve) => {
-      const child = spawn("rg", ["--files", "--glob", pattern], { cwd: root });
+      // Same shape as the Bash and Grep fixes: a spawned child that outlives its parent,
+      // or one that never exits, used to hold the turn open indefinitely because the
+      // promise settled only on `close`.
+      const child = spawn("rg", ["--files", "--glob", pattern], {
+        cwd: root,
+        detached: true,
+      });
       let stdout = "";
+      let settled = false;
+      let graceTimer: NodeJS.Timeout | undefined;
+
+      const killGroup = (): void => {
+        const pid = child.pid;
+        if (pid === undefined) return;
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            /* already gone */
+          }
+        }
+      };
+
+      const finish = (files: string[]): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        if (graceTimer) clearTimeout(graceTimer);
+        resolve(files);
+      };
+
+      const deadline = setTimeout(() => {
+        killGroup();
+        graceTimer = setTimeout(() => finish([]), 5_000);
+      }, SEARCH_TIMEOUT_MS);
+
       child.stdout.on("data", (chunk: Buffer) => {
         stdout += chunk.toString("utf8");
-        if (stdout.length > 4_000_000) child.kill("SIGKILL");
+        if (stdout.length > 4_000_000) killGroup();
       });
-      child.on("error", () => resolve([]));
+      child.on("error", () => finish([]));
       child.on("close", (code) => {
         if (code === 0 || code === 1) {
-          resolve(
+          finish(
             stdout
               .split("\n")
               .filter(Boolean)
               .map((relative) => path.resolve(root, relative)),
           );
         } else {
-          resolve([]);
+          finish([]);
         }
       });
     });
