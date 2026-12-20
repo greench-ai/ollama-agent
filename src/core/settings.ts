@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { PERMISSION_MODES, type PermissionMode } from "./permissions.ts";
@@ -126,6 +127,14 @@ export interface BackendSettings {
   host: string;
   /** Bearer token; for Ollama Cloud or a llama-server started with --api-key. */
   apiKey?: string;
+  /**
+   * Path to a 0600 file containing the bearer token.
+   *
+   * Preferred over `apiKey`: the backend list lives in an environment variable, and an
+   * environment variable is inherited by every process a tool spawns, so an inline key is
+   * readable from /proc by anything running as the same user. A path is not a secret.
+   */
+  apiKeyFile?: string;
   /** Model to send for llamacpp; llama-server ignores it but older builds reject "". */
   model?: string;
   /** Keep the entry but stop probing it. */
@@ -139,7 +148,7 @@ export function backendsFromEnv(env: NodeJS.ProcessEnv = process.env): BackendSe
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter((entry): entry is BackendSettings => {
+    const accepted = parsed.filter((entry): entry is BackendSettings => {
       if (!entry || typeof entry !== "object") return false;
       const item = entry as Record<string, unknown>;
       return (
@@ -147,6 +156,20 @@ export function backendsFromEnv(env: NodeJS.ProcessEnv = process.env): BackendSe
         (item.kind === "ollama" || item.kind === "llamacpp") &&
         typeof item.host === "string"
       );
+    });
+    // Resolve apiKeyFile now, so the key exists only in this process's memory and never in
+    // a child's environment.
+    return accepted.map((backend) => {
+      if (backend.apiKey || !backend.apiKeyFile) return backend;
+      try {
+        const key = readFileSync(backend.apiKeyFile, "utf8").trim();
+        return key ? { ...backend, apiKey: key } : backend;
+      } catch {
+        // A missing or unreadable key file must not drop the whole backend: the model
+        // list is still useful, and the failure shows up as a 401 when that backend is
+        // actually used.
+        return backend;
+      }
     });
   } catch {
     return [];
