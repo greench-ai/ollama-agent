@@ -8,6 +8,47 @@ const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
 const MAX_CAPTURE = 1_000_000;
 
+/**
+ * Does this command deliberately detach work the harness cannot follow?
+ *
+ * `nohup`, `setsid`, `disown`, and a trailing `&` all hand a job to the init system. The
+ * command then returns immediately and the tool reports success, while the real work
+ * carries on unobserved - which is precisely how sixteen leaked worker pools accumulated
+ * on 2026-12-20. Detecting it at the call site is the only reliable moment: afterwards
+ * nothing distinguishes the leak from normal background activity.
+ */
+export function detectDetachment(command: string): string[] {
+  const reasons: string[] = [];
+  // Strip heredoc bodies FIRST. Order matters: stripping quotes first turns `<<'EOF'`
+  // into `<<''`, which destroys the delimiter and leaves the body intact - the exact
+  // mistake that made the first version of this check miss heredocs entirely.
+  let code = command.replace(
+    // A terminator may be followed by end-of-line, end-of-string, or a command separator
+    // (`EOF; echo ok` and `EOF && x` are both valid). Requiring a newline missed those and
+    // left the body in place, so its contents were scanned as shell code.
+    /<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?[\s\S]*?(?:^|\n)\1[ \t]*(?=[\n;]|&&|\|\||$)/m,
+    "<<HEREDOC",
+  );
+  // Then strip quoted strings, so `echo "nohup"` and `grep 'setsid'` do not trip it.
+  code = code
+    .replace(/'(?:[^'\\]|\\.)*'/g, "''")
+    .replace(/"(?:[^"\\]|\\.)*"/g, '""');
+
+  if (/\bsetsid\b/.test(code)) reasons.push("setsid (starts a new session)");
+  if (/\bnohup\b/.test(code)) reasons.push("nohup (ignores SIGHUP)");
+  if (/\bdisown\b/.test(code)) reasons.push("disown (removes it from job control)");
+  // A trailing `&`, or `&` before a separator, backgrounds the preceding command.
+  // A single `&` backgrounds a command; `&&` is just an AND-list and must not match.
+  // `& wait`, `& echo done` and a bare trailing `&` all background something, so the
+  // pattern anchors on the operator rather than on end-of-line.
+  // Exclude the redirect forms: `2>&1`, `&>file`, `>&file` all contain `&` but start no
+  // background job.
+  if (/(?<!&)&(?![&>])(?!\s*>)/.test(code) && !/\d?>\s*&\s*\d/.test(code)) {
+    reasons.push("trailing & (background job)");
+  }
+  return reasons;
+}
+
 interface ProcessOutput {
   code: number | null;
   signal: NodeJS.Signals | null;
@@ -25,6 +66,8 @@ interface ProcessOutput {
    * Non-empty means `kill(-pgid)` alone would have leaked them.
    */
   escaped: string[];
+  /** The per-spawn marker, so the caller can reap detached work after a clean exit. */
+  markerId: string;
 }
 
 /** How long to wait for `close` after killing the process group, before giving up. */
@@ -82,7 +125,7 @@ function runCommand(
       settled = true;
       clearTimeout(deadline);
       if (graceTimer) clearTimeout(graceTimer);
-      resolve({ code, signal, stdout, stderr, timedOut, abandoned, escaped });
+      resolve({ code, signal, stdout, stderr, timedOut, abandoned, escaped, markerId });
     };
 
     let escaped: string[] = [];
@@ -147,6 +190,8 @@ export const bashTool: Tool = {
 
     const result = await runCommand(command, ctx.cwd, timeout);
     const sections: string[] = [];
+    /** Set when a detached job was found and killed, so the call is flagged as an error. */
+    let isDetachedReaped = false;
     if (result.timedOut && result.abandoned) {
       sections.push(
         `Command timed out after ${timeout}ms. Its process group was killed, but a ` +
@@ -164,6 +209,26 @@ export const bashTool: Tool = {
           `${result.escaped.length === 1 ? "it" : "them"} by its own marker.`,
       );
     }
+    // Tell the model, before the output, that this command detached work. Without this
+    // note a backgrounded job looks like a clean success and the model repeats it.
+    const detachReasons = detectDetachment(command);
+    if (detachReasons.length > 0) {
+      sections.push(
+        `Warning: this command detached work (${detachReasons.join(", ")}). ` +
+          `The command returned but anything it launched is now outside this session: ` +
+          `its output will not come back here and it counts against the machine's CPU ` +
+          `until something else stops it. Do not re-issue this to "check progress" - ` +
+          `read the log file or query the process directly instead.`,
+      );
+      // Reap whatever the command left behind. Harmless when nothing is running.
+      const orphans = sweepMarkedProcesses(result.markerId);
+      if (orphans.names.length > 0) {
+        sections.push(
+          `Reaped ${orphans.names.length} detached process(es): ${orphans.names.join(", ")}.`,
+        );
+        isDetachedReaped = true;
+      }
+    }
     sections.push(`exit code: ${result.code ?? "signal " + (result.signal ?? "unknown")}`);
     if (result.stdout.trim()) sections.push(`stdout:\n${truncate(result.stdout, 40_000)}`);
     if (result.stderr.trim()) sections.push(`stderr:\n${truncate(result.stderr, 20_000)}`);
@@ -172,7 +237,8 @@ export const bashTool: Tool = {
 
     return {
       content: sections.join("\n"),
-      isError: result.timedOut || (result.code !== null && result.code !== 0),
+      isError:
+        result.timedOut || isDetachedReaped || (result.code !== null && result.code !== 0),
     };
   },
 };
