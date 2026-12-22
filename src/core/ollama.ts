@@ -227,6 +227,9 @@ export function toOllamaMessages(
 
 const MAX_ARGUMENT_PREVIEW = 500;
 
+/** Abort a stream that goes this long without a chunk. */
+const STREAM_IDLE_TIMEOUT_MS = 180_000;
+
 /**
  * Turn a model's argument payload into a tool input object.
  *
@@ -302,6 +305,50 @@ export function contextWindowFromShow(body: {
   }
   if (lengths.length === 0) return undefined;
   return Math.floor(Math.max(...lengths));
+}
+
+/**
+ * Wrap a byte stream so reading it fails when no chunk arrives for `idleMs`.
+ *
+ * A provider that has accepted a request and then gone quiet is indistinguishable from one
+ * that is thinking hard, so the only safe rule is a generous idle deadline: long enough for
+ * a slow token, short enough that the user is not left staring at a frozen window.
+ *
+ * The abort is per-read, not per-request: every chunk that arrives resets the clock, so a
+ * slow but live generation is never cut off.
+ */
+async function* withIdleDeadline(
+  stream: AsyncIterable<Uint8Array>,
+  idleMs: number,
+  label: string,
+): AsyncGenerator<Uint8Array> {
+  const iterator = stream[Symbol.asyncIterator]();
+  for (;;) {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(
+          new Error(
+            `${label} sent nothing for ${Math.round(idleMs / 1000)}s; the stream is ` +
+              `stalled and the turn was aborted. The model server may be wedged or the ` +
+              `connection dropped without an error.`,
+          ),
+        );
+      }, idleMs);
+      timer.unref?.();
+    });
+    try {
+      const next = await Promise.race([iterator.next(), timeout]);
+      if (next.done) return;
+      yield next.value;
+    } catch (error) {
+      // Stop the underlying read so the socket is not left open.
+      void iterator.return?.();
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 }
 
 export class OllamaProvider implements Provider {
@@ -490,7 +537,11 @@ export class OllamaProvider implements Provider {
     let buffer = "";
     let sawToolCall = false;
 
-    const stream = response.body as unknown as AsyncIterable<Uint8Array>;
+    const stream = withIdleDeadline(
+      response.body as unknown as AsyncIterable<Uint8Array>,
+      STREAM_IDLE_TIMEOUT_MS,
+      "Ollama",
+    );
     for await (const chunk of stream) {
       buffer += decoder.decode(chunk, { stream: true });
       let newline = buffer.indexOf("\n");
